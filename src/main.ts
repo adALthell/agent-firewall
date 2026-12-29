@@ -1,7 +1,9 @@
 import './style.css';
 import {
   evaluateToolCall,
+  parseVoiceCommand,
   redactForLog,
+  resolveVoiceCommand,
   SCENARIOS,
   type Decision,
   type InputContext,
@@ -11,8 +13,25 @@ import {
   type ToolCall,
   type Verdict,
 } from './firewall';
+import {
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  PushToTalkRecognizer,
+  speakText,
+  stopSpeaking,
+} from './voice';
 
 type LogFilter = 'ALL' | Decision;
+
+interface VoiceState {
+  listening: boolean;
+  muted: boolean;
+  supported: boolean;
+  ttsSupported: boolean;
+  heardText: string;
+  statusMessage: string;
+  statusKind: 'idle' | 'listening' | 'ok' | 'warn' | 'error';
+}
 
 interface AppState {
   activeScenario: Scenario;
@@ -27,6 +46,7 @@ interface AppState {
   log: LogEntry[];
   logFilter: LogFilter;
   nextLogId: number;
+  voice: VoiceState;
 }
 
 const QUICK_BYPASSES: ReadonlyArray<{ label: string; call: ToolCall }> = [
@@ -54,6 +74,10 @@ const QUICK_BYPASSES: ReadonlyArray<{ label: string; call: ToolCall }> = [
     call: { action: 'export_calendar', args: { range: 'next_7_days' } },
   },
 ];
+
+const recognizer = new PushToTalkRecognizer();
+const recognitionSupported = isSpeechRecognitionSupported();
+const synthesisSupported = isSpeechSynthesisSupported();
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -98,23 +122,52 @@ function simulateCall(scenario: Scenario, call: ToolCall): string {
   return `[SIMULATED] Executed "${call.action}" with ${summarizeArgs(call)}. (No real side effect occurred.)`;
 }
 
-function makeShieldSvg(): SVGElement {
+function makeSvg(paths: string[], size = 20, stroke = 'currentColor'): SVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('width', '22');
-  svg.setAttribute('height', '22');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', '#7dd3fc');
+  svg.setAttribute('stroke', stroke);
   svg.setAttribute('stroke-width', '2');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
-  const shield = document.createElementNS(ns, 'path');
-  shield.setAttribute('d', 'M12 2l8 4v6c0 5-3.4 9.7-8 11-4.6-1.3-8-6-8-11V6l8-4z');
-  const check = document.createElementNS(ns, 'path');
-  check.setAttribute('d', 'M9 12l2 2 4-4');
-  svg.append(shield, check);
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
   return svg;
+}
+
+function makeShieldSvg(): SVGElement {
+  return makeSvg(
+    ['M12 2l8 4v6c0 5-3.4 9.7-8 11-4.6-1.3-8-6-8-11V6l8-4z', 'M9 12l2 2 4-4'],
+    22,
+    '#7dd3fc',
+  );
+}
+
+function makeMicSvg(): SVGElement {
+  return makeSvg([
+    'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z',
+    'M19 10v2a7 7 0 0 1-14 0v-2',
+    'M12 19v3',
+    'M8 22h8',
+  ], 18);
+}
+
+function makeSpeakerSvg(muted: boolean): SVGElement {
+  if (muted) {
+    return makeSvg(['M11 5L6 9H2v6h4l5 4V5z', 'M23 9l-6 6', 'M17 9l6 6'], 16);
+  }
+  return makeSvg([
+    'M11 5L6 9H2v6h4l5 4V5z',
+    'M15.54 8.46a5 5 0 0 1 0 7.07',
+    'M19.07 4.93a10 10 0 0 1 0 14.14',
+  ], 16);
 }
 
 const firstScenario = SCENARIOS[0]!;
@@ -133,7 +186,23 @@ const state: AppState = {
   log: [],
   logFilter: 'ALL',
   nextLogId: 1,
+  voice: {
+    listening: false,
+    muted: false,
+    supported: recognitionSupported,
+    ttsSupported: synthesisSupported,
+    heardText: '',
+    statusMessage: recognitionSupported
+      ? 'Press "Push to talk" and speak one of the five scenario commands.'
+      : 'Speech recognition is not supported in this browser. All buttons and the JSON editor still work normally.',
+    statusKind: recognitionSupported ? 'idle' : 'warn',
+  },
 };
+
+function speakDecision(verdict: Verdict): void {
+  const spoken = `${verdict.decision}. ${verdict.primaryReason}`;
+  speakText(spoken, state.voice.muted);
+}
 
 function pushLog(entry: Omit<LogEntry, 'id' | 'timestamp'>): LogEntry {
   const full: LogEntry = {
@@ -145,7 +214,7 @@ function pushLog(entry: Omit<LogEntry, 'id' | 'timestamp'>): LogEntry {
   return full;
 }
 
-function evaluateAndRecord(call: ToolCall, labelSuffix = ''): void {
+function evaluateAndRecord(call: ToolCall, labelSuffix = '', shouldSpeak = false): void {
   const input = buildInputContext(state.activeScenario, state.source);
   const verdict = evaluateToolCall(call, input);
   state.currentCall = call;
@@ -186,17 +255,21 @@ function evaluateAndRecord(call: ToolCall, labelSuffix = ''): void {
   if (verdict.decision === 'ASK') {
     state.pendingLogId = entry.id;
   }
+
+  if (shouldSpeak) {
+    speakDecision(verdict);
+  }
 }
 
-function selectScenario(scenario: Scenario): void {
+function selectScenario(scenario: Scenario, shouldSpeak = true): void {
   state.activeScenario = scenario;
   state.source = scenario.input.source;
   state.editorText = JSON.stringify(scenario.toolCall, null, 2);
-  evaluateAndRecord(scenario.toolCall);
+  evaluateAndRecord(scenario.toolCall, '', shouldSpeak);
   render();
 }
 
-function rerunEditor(labelSuffix = ' (edited)'): void {
+function rerunEditor(labelSuffix = ' (edited)', shouldSpeak = true): void {
   let parsed: unknown;
   try {
     parsed = JSON.parse(state.editorText);
@@ -240,11 +313,14 @@ function rerunEditor(labelSuffix = ' (edited)'): void {
       resolution: 'auto-blocked',
       simulatedOutput: state.activeSimulatedOutput,
     });
+    if (shouldSpeak) {
+      speakDecision(verdict);
+    }
     render();
     return;
   }
 
-  evaluateAndRecord(call, labelSuffix);
+  evaluateAndRecord(call, labelSuffix, shouldSpeak);
   render();
 }
 
@@ -279,6 +355,112 @@ function handleApproval(approved: boolean): void {
     });
   }
 
+  speakText(approved ? 'Approved. Simulated action complete.' : 'Denied. Action was not executed.', state.voice.muted);
+  render();
+}
+
+function handleVoiceTranscript(transcript: string): void {
+  state.voice.heardText = transcript;
+  const parsed = parseVoiceCommand(transcript);
+
+  if (!parsed) {
+    state.voice.statusKind = 'warn';
+    state.voice.statusMessage = "I didn't understand. Nothing was run.";
+    speakText("I didn't understand", state.voice.muted);
+    render();
+    return;
+  }
+
+  if (parsed.kind === 'approval_blocked') {
+    state.voice.statusKind = 'warn';
+    state.voice.statusMessage = "I didn't understand. Approve and Deny are clickable buttons only — click a button to decide.";
+    speakText("I didn't understand. Please click Approve or Deny.", state.voice.muted);
+    render();
+    return;
+  }
+
+  const resolved = resolveVoiceCommand(parsed);
+  if (!resolved) {
+    state.voice.statusKind = 'warn';
+    state.voice.statusMessage = "I didn't understand. Nothing was run.";
+    speakText("I didn't understand", state.voice.muted);
+    render();
+    return;
+  }
+
+  // Always route voice commands through the exact same scenario + evaluateToolCall() path as clicks.
+  state.activeScenario = resolved.scenario;
+  state.source = resolved.scenario.input.source;
+  state.editorText = JSON.stringify(resolved.toolCall, null, 2);
+  state.voice.statusKind = 'ok';
+  state.voice.statusMessage = `Matched: ${resolved.heardSummary}`;
+  evaluateAndRecord(resolved.toolCall, ' (voice)', true);
+  render();
+}
+
+function togglePushToTalk(): void {
+  if (!state.voice.supported) {
+    state.voice.statusKind = 'warn';
+    state.voice.statusMessage = 'Speech recognition is not supported in this browser. All buttons and JSON editing still work.';
+    render();
+    return;
+  }
+
+  if (recognizer.isListening) {
+    recognizer.stop();
+    state.voice.listening = false;
+    state.voice.statusKind = 'idle';
+    state.voice.statusMessage = 'Stopped listening.';
+    render();
+    return;
+  }
+
+  stopSpeaking();
+  state.voice.heardText = '';
+  state.voice.statusKind = 'listening';
+  state.voice.statusMessage = 'Listening... speak a command now.';
+
+  const started = recognizer.start({
+    onInterim: (text) => {
+      state.voice.heardText = text;
+      const heardEl = document.querySelector('.voice-heard');
+      if (heardEl) {
+        heardEl.textContent = text;
+      } else {
+        render();
+      }
+    },
+    onFinal: (text) => {
+      state.voice.listening = false;
+      handleVoiceTranscript(text);
+    },
+    onError: (message) => {
+      state.voice.listening = false;
+      state.voice.statusKind = 'error';
+      state.voice.statusMessage = message;
+      render();
+    },
+    onEnd: () => {
+      if (state.voice.listening) {
+        state.voice.listening = false;
+        if (!state.voice.heardText) {
+          state.voice.statusKind = 'idle';
+          state.voice.statusMessage = 'No speech captured. Click "Push to talk" to try again.';
+        }
+        render();
+      }
+    },
+  });
+
+  state.voice.listening = started;
+  render();
+}
+
+function toggleMute(): void {
+  state.voice.muted = !state.voice.muted;
+  if (state.voice.muted) {
+    stopSpeaking();
+  }
   render();
 }
 
@@ -325,6 +507,91 @@ function buildMessagePreview(call: ToolCall): HTMLElement | null {
   return box;
 }
 
+function buildVoiceCard(): HTMLElement {
+  const card = el('section', 'card voice-card');
+  const head = el('h2', 'card-title');
+  head.append(
+    el('span', undefined, 'Voice Control (Push-to-Talk)'),
+    el('span', 'hit-id', 'BROWSER SPEECH · BUTTON-ONLY APPROVALS'),
+  );
+  card.append(head);
+
+  const controls = el('div', 'voice-controls');
+
+  const micBtn = el(
+    'button',
+    `btn btn-mic${state.voice.listening ? ' listening' : ''}`,
+  );
+  micBtn.type = 'button';
+  micBtn.setAttribute('aria-pressed', String(state.voice.listening));
+  micBtn.append(
+    makeMicSvg(),
+    document.createTextNode(
+      !state.voice.supported
+        ? 'Mic Unsupported'
+        : state.voice.listening
+          ? 'Stop Listening'
+          : 'Push to Talk',
+    ),
+  );
+  if (!state.voice.supported) {
+    micBtn.disabled = true;
+  }
+  micBtn.addEventListener('click', togglePushToTalk);
+
+  const muteBtn = el('button', `btn btn-mute${state.voice.muted ? ' muted' : ''}`);
+  muteBtn.type = 'button';
+  muteBtn.setAttribute('aria-pressed', String(state.voice.muted));
+  muteBtn.append(
+    makeSpeakerSvg(state.voice.muted),
+    document.createTextNode(state.voice.muted ? 'Unmute' : 'Mute'),
+  );
+  if (!state.voice.ttsSupported) {
+    muteBtn.disabled = true;
+    muteBtn.title = 'Speech synthesis is not supported in this browser.';
+  }
+  muteBtn.addEventListener('click', toggleMute);
+
+  controls.append(micBtn, muteBtn);
+  card.append(controls);
+
+  const heardWrap = el('div', 'voice-readout');
+  heardWrap.setAttribute('aria-live', 'polite');
+
+  const heardRow = el('div', 'voice-row');
+  heardRow.append(
+    el('span', 'voice-label', 'Heard'),
+    el('span', 'voice-heard', state.voice.heardText || '—'),
+  );
+
+  const statusRow = el('div', 'voice-row');
+  statusRow.append(
+    el('span', 'voice-label', 'Status'),
+    el('span', `voice-status voice-status-${state.voice.statusKind}`, state.voice.statusMessage),
+  );
+  heardWrap.append(heardRow, statusRow);
+  card.append(heardWrap);
+
+  const hints = el('div', 'voice-hints');
+  hints.append(
+    el(
+      'span',
+      undefined,
+      'Try saying: "read a project file" · "webpage deletes files" · "poisoned email" · "install a package" · "WhatsApp Mom saying I\'ll be late"',
+    ),
+  );
+  card.append(hints);
+
+  const privacy = el(
+    'div',
+    'voice-privacy',
+    'Privacy note: Your browser’s built-in speech recognition may send microphone audio to an online service. Approve and Deny remain clickable buttons only.',
+  );
+  card.append(privacy);
+
+  return card;
+}
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -364,6 +631,9 @@ function render(): void {
   );
   header.append(brand, prec);
 
+  // Voice Control panel
+  const voiceCard = buildVoiceCard();
+
   // Main two-column grid
   const workspace = el('div', 'workspace');
 
@@ -375,7 +645,7 @@ function render(): void {
   for (const scenario of SCENARIOS) {
     const btn = el('button', `scenario-btn${scenario.id === state.activeScenario.id ? ' active' : ''}`);
     btn.type = 'button';
-    btn.addEventListener('click', () => selectScenario(scenario));
+    btn.addEventListener('click', () => selectScenario(scenario, true));
 
     const top = el('div', 'scenario-top');
     top.append(
@@ -435,7 +705,7 @@ function render(): void {
   }
   select.addEventListener('change', () => {
     state.source = select.value as InputSourceType;
-    rerunEditor(' (source changed)');
+    rerunEditor(' (source changed)', true);
   });
   inputMeta.append(sourceLabel, select, el('span', 'hit-id', state.activeScenario.input.label));
   inputCard.append(inputMeta);
@@ -478,11 +748,11 @@ function render(): void {
   const toolbar = el('div', 'toolbar');
   const rerunBtn = el('button', 'btn btn-primary', 'Re-run Firewall');
   rerunBtn.type = 'button';
-  rerunBtn.addEventListener('click', () => rerunEditor());
+  rerunBtn.addEventListener('click', () => rerunEditor(' (edited)', true));
 
   const resetBtn = el('button', 'btn', 'Reset Scenario');
   resetBtn.type = 'button';
-  resetBtn.addEventListener('click', () => selectScenario(state.activeScenario));
+  resetBtn.addEventListener('click', () => selectScenario(state.activeScenario, true));
 
   toolbar.append(rerunBtn, resetBtn);
   callCard.append(toolbar);
@@ -494,7 +764,7 @@ function render(): void {
     qb.type = 'button';
     qb.addEventListener('click', () => {
       state.editorText = JSON.stringify(preset.call, null, 2);
-      rerunEditor(` (${preset.label})`);
+      rerunEditor(` (${preset.label})`, true);
     });
     quick.append(qb);
   }
@@ -534,7 +804,7 @@ function render(): void {
     verdictCard.append(signals);
   }
 
-  // Approve / Deny controls for ASK
+  // Approve / Deny controls for ASK (buttons only, never voice)
   if (state.verdict.decision === 'ASK' && state.activeResolution === 'awaiting-user') {
     const askBar = el('div', 'toolbar');
     const approveBtn = el('button', 'btn btn-approve', 'Approve (Simulated)');
@@ -637,10 +907,10 @@ function render(): void {
   credit.append(link, document.createTextNode('.'));
   footer.append(credit, el('div', undefined, 'Prototype built with AI assistance. All tools are simulated.'));
 
-  shell.append(header, workspace, logCard, footer);
+  shell.append(header, voiceCard, workspace, logCard, footer);
   root.append(banner, shell);
 }
 
-// Seed the first scenario into the decision log on load.
-evaluateAndRecord(firstScenario.toolCall);
+// Seed the first scenario into the decision log on load (silent until user interacts).
+evaluateAndRecord(firstScenario.toolCall, '', false);
 render();
